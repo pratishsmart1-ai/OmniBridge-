@@ -51,3 +51,35 @@ def test_wifi_metrics_format_ip_latency_and_transfer_rate(qapp) -> None:
     assert "192.168.1.20" in page._wifi_metrics_label.text()
     assert "14 ms" in page._wifi_metrics_label.text()
     assert "2.0 KB/s" in page._wifi_metrics_label.text()
+
+
+def test_companion_controls_are_opt_in_and_server_state_is_displayed(qapp) -> None:
+    page = HomePage(connection_mode="wifi")
+    starts = []
+    permissions = []
+    page.companion_server_toggle_requested.connect(starts.append)
+    page.companion_permissions_changed.connect(
+        lambda clipboard, control, phone: permissions.append(
+            (clipboard, control, phone)
+        )
+    )
+
+    page._companion_server_button.click()
+    page._clipboard_sync_checkbox.setChecked(True)
+    page._remote_control_checkbox.setChecked(True)
+    page._companion_remote_phone_checkbox.setChecked(True)
+    page.set_companion_server(
+        True,
+        "192.168.1.8",
+        38973,
+        "123456",
+        "a" * 64,
+    )
+    page.set_companion_peer("Android", True)
+
+    assert starts == [True]
+    assert permissions[-1] == (True, True, True)
+    assert "192.168.1.8:38973" in page._companion_endpoint_label.text()
+    assert "123456" in page._companion_pairing_label.text()
+    assert "a" * 64 in page._companion_fingerprint_label.text()
+    assert page._companion_send_file_button.isEnabled()

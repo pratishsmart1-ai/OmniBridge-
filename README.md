@@ -2,45 +2,44 @@
 
 > Your phone and Windows PC, connected over USB or a local Wi-Fi network.
 
-DroidDesk is a Windows desktop app for working with a real Android device. USB
-connections use ADB. Wi-Fi connections use Android Wireless Debugging and ADB's
-TLS pairing; DroidDesk does not start a public-facing control server.
+DroidDesk is a Windows desktop app for connecting to Android over USB, ADB
+Wireless Debugging, or the native Android companion app. Companion connections
+use a TLS WebSocket listener bound to an active private IPv4 interface.
 
 ## Features
 
-- USB and Android Wireless Debugging connection modes
+- USB and Wi-Fi connection modes
+- Native Kotlin Android companion app with local network discovery and manual IP entry
+- Pinned TLS WebSocket connection, short-lived pairing codes, and saved auth tokens
 - Local ADB TLS service discovery, secure pairing, and manual private IPv4 entry
-- Android screen mirroring and Windows-to-Android control through scrcpy
-- Two-way file transfer through ADB
-- Clipboard synchronization through scrcpy
-- Connection state, Wi-Fi address, ADB round-trip latency, transfer progress/speed,
-  and reconnect controls
+- Android screen mirroring and Windows-to-Android screen sharing
+- Two-way file transfer and opt-in clipboard synchronization
+- Optional remote input in both directions; Android Accessibility is required for
+  Windows-to-Android control
+- Connection state, Wi-Fi address, latency, transfer speed, and reconnect controls
 - Device details, screenshots, settings, and activity log
 
-Wi-Fi features require Android 11 or later with Wireless Debugging available.
-Pairing and connection ports are assigned by Android and can change; do not
-assume they are both `5555`.
-
-### Not included
-
-This repository has no Android companion app. As a result, Windows-screen sharing
-to Android and Android-to-Windows remote input are not supported by this
-ADB-based implementation. A Kotlin companion app and a separate authenticated
-communication protocol would be needed for those directions. DroidDesk does not
-show controls for those unavailable features.
+ADB Wi-Fi features require Android 11 or later with Wireless Debugging available.
+The companion app supports Android 8.0 (API 26) and later.
 
 ## Security and network requirements
 
-- Keep the Windows PC and phone on the same trusted local network.
-- Enter only a private IPv4 address. Public, loopback, multicast, and invalid
-  addresses are rejected.
-- On Android, enable **Developer options → Wireless debugging** and approve
-  pairing on the phone. ADB Wireless Debugging supplies TLS transport and pairing;
-  DroidDesk does not save the pairing code.
-- Disabling Wireless Debugging or changing networks may disconnect the phone.
-  Switch to Wi-Fi mode and choose **Connect / Reconnect** to reconnect.
-- ADB and scrcpy run on the Windows PC. The app does not create a listening
-  WebSocket or file-transfer server.
+- Keep both devices on the same trusted private network.
+- The companion listener binds to a private IPv4 interface and rejects peers
+  outside that interface's subnet; it never binds to all interfaces or a public
+  address. Windows Firewall may ask to allow DroidDesk on a private network.
+- The Android app pins the desktop's self-signed TLS certificate. Compare the
+  full SHA-256 fingerprint in both apps before pairing; do not accept a mismatch.
+- Pairing codes expire after five minutes and are not saved. The persistent
+  desktop certificate and token hashes live in the per-user DroidDesk data
+  directory; Android stores the paired token encrypted with Android Keystore.
+- Android-to-Windows files are saved under the per-user `DroidDesk\Received`
+  folder. Files sent to Android are kept in its private app storage and can be
+  opened or shared from **View received files**.
+- Clipboard sync, PC screen sharing, and each remote-control direction require
+  explicit consent in their respective apps. Windows-to-Android control also
+  requires the user to enable DroidDesk in Android Accessibility settings.
+- ADB and scrcpy remain available and do not use the companion server.
 
 USB remains available in **USB Connection** mode and does not require Wi-Fi
 pairing.
@@ -49,6 +48,7 @@ pairing.
 
 - Python 3.12+
 - `PySide6>=6.7.0`
+- `cryptography>=44.0.0`
 - `pytest>=8.0.0` (for tests)
 - Android Platform Tools (`adb.exe`)
 - `scrcpy` (for screen mirroring and remote input)
@@ -64,26 +64,41 @@ winget install Genymobile.scrcpy
 If ADB or scrcpy is not on `PATH`, set the executable paths in DroidDesk
 **Settings**.
 
+## Build the Android app
+
+Open the `android` directory in Android Studio, allow Gradle to sync, and build
+or install the `app` configuration. The project targets Android SDK 35 and
+requires JDK 17.
+
 ## Run
 
 ```powershell
 python main.py
 ```
 
-## Connect over Wi-Fi
+## Connect with the Android companion app
 
-1. Connect the phone and PC to the same private Wi-Fi network.
-2. On Android, open **Developer options → Wireless debugging**.
-3. In DroidDesk **Home**, choose **Wi-Fi Connection** and select **Discover**.
-4. On Android, choose **Pair device with pairing code**. Select the discovered
-   **Pairing** endpoint (or enter its private IP and pairing port), enter the
-   displayed six-digit code in DroidDesk, and select **Pair**. Approve any
-   confirmation shown by Android.
-5. Discover again if needed, select the **Connect** endpoint to fill in Android's
-   current connection port, and select **Connect / Reconnect**. You can also enter
-   the private IP and connection port manually.
-6. Once connected, use **Desktop** for scrcpy and **File Transfer** for uploads
-   and downloads. Clipboard sync is provided by scrcpy while mirroring.
+1. Connect the PC and Android phone to the same private Wi-Fi network.
+2. In DroidDesk **Home**, select **Wi-Fi Connection** and start the
+   **DroidDesk Android Companion** server.
+3. Install and open the Android app. Select **Discover Windows PC** or enter the
+   Windows private IP and port shown by DroidDesk.
+4. Copy the desktop's full TLS SHA-256 fingerprint into the Android app.
+   Verify it matches exactly, then select **Connect / Reconnect**.
+5. Enter the six-digit code displayed by DroidDesk within five minutes and select
+   **Pair this phone**. The token is stored by Android Keystore for reconnects.
+6. Use the app's file, clipboard, screen-sharing, and remote-control actions.
+   Screen capture prompts for Android's system permission; PC control prompts
+   for Android Accessibility permission. Permissions default to off.
+
+## Connect with ADB Wireless Debugging
+
+1. On Android, open **Developer options → Wireless debugging**.
+2. In DroidDesk **Home**, use the **ADB Wireless Debugging** panel and select
+   **Discover**.
+3. Pair with the Android-displayed pairing endpoint/code, then discover and
+   connect to Android's current connection endpoint.
+4. Use **Desktop** for scrcpy and **File Transfer** for ADB transfers.
 
 Pairing and connection use separate Android-assigned ports. Pairing does not
 automatically connect the device. Use the current connection port shown by

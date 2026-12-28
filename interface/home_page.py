@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QImage, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -32,6 +34,28 @@ from core.wifi_adb import WifiAdbService
 
 _MAX_ACTIVITY_ITEMS = 40
 
+
+class _ScreenPreview(QLabel):
+    clicked = Signal(float, float)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        pixmap = self.pixmap()
+        if event.button() == Qt.MouseButton.LeftButton and pixmap is not None and not pixmap.isNull():
+            content = self.contentsRect()
+            scale = min(content.width() / pixmap.width(), content.height() / pixmap.height())
+            shown_width = pixmap.width() * scale
+            shown_height = pixmap.height() * scale
+            left = content.x() + (content.width() - shown_width) / 2
+            top = content.y() + (content.height() - shown_height) / 2
+            point = event.position()
+            x = (point.x() - left) / shown_width
+            y = (point.y() - top) / shown_height
+            if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+                self.clicked.emit(x, y)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
 _BADGE_STYLES = {
     ConnectionState.NO_DEVICE: ("#1e232c", "#a3afc2", "#323b4a"),
     ConnectionState.DEVICE_DETECTED: ("#2f2512", "#f0b44c", "#57411c"),
@@ -55,6 +79,12 @@ class HomePage(QWidget):
     wifi_pair_requested = Signal(str, int, str)
     wifi_connect_requested = Signal(str, int)
     wifi_disconnect_requested = Signal(str, int)
+    companion_server_toggle_requested = Signal(bool)
+    companion_permissions_changed = Signal(bool, bool, bool)
+    companion_send_file_requested = Signal()
+    companion_forget_requested = Signal()
+    companion_screen_share_changed = Signal(bool)
+    companion_android_input_requested = Signal(object)
 
     def __init__(
         self,
@@ -67,6 +97,7 @@ class HomePage(QWidget):
         super().__init__(parent)
         self._suppress_device_combo = False
         self._suppress_mode_combo = False
+        self._companion_peer_connected = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -122,6 +153,9 @@ class HomePage(QWidget):
         self._wifi_card = self._build_wifi_card(wifi_host, wifi_port)
         self._wifi_card.setVisible(connection_mode == "wifi")
         layout.addWidget(self._wifi_card)
+        self._companion_card = self._build_companion_card()
+        self._companion_card.setVisible(connection_mode == "wifi")
+        layout.addWidget(self._companion_card)
 
         # Hero connection card
         hero = QFrame()
@@ -266,15 +300,180 @@ class HomePage(QWidget):
         layout.addWidget(self._wifi_status_label)
 
         limits = QLabel(
-            "This mode supports Android screen mirroring/control and file transfer. "
-            "Windows-screen sharing to Android and Android-to-Windows remote control "
-            "require a separate Android companion app. Use the current port shown in "
-            "Wireless debugging, not the legacy adb tcpip port."
+            "Use the ADB panel for Android Wireless Debugging, or start the companion "
+            "server below to pair the native Android app. The companion server is "
+            "separate from ADB and binds only to a private network address."
         )
         limits.setObjectName("mutedText")
         limits.setWordWrap(True)
         layout.addWidget(limits)
         return card
+
+    def _build_companion_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+
+        title = QLabel("DroidDesk Android Companion")
+        title.setObjectName("cardTitle")
+        layout.addWidget(title)
+
+        instructions = QLabel(
+            "Start the private-network TLS server, then connect from the Android app. "
+            "Compare the SHA-256 certificate fingerprint shown here with the app "
+            "before pairing. The listener binds only to an active private IPv4 interface."
+        )
+        instructions.setObjectName("mutedText")
+        instructions.setWordWrap(True)
+        layout.addWidget(instructions)
+
+        self._companion_status_label = QLabel("Server stopped.")
+        self._companion_status_label.setObjectName("mutedText")
+        self._companion_status_label.setWordWrap(True)
+        layout.addWidget(self._companion_status_label)
+
+        self._companion_endpoint_label = QLabel("Address: —")
+        self._companion_endpoint_label.setObjectName("fieldValue")
+        self._companion_endpoint_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self._companion_endpoint_label)
+
+        self._companion_pairing_label = QLabel("Pairing code: —")
+        self._companion_pairing_label.setObjectName("fieldValue")
+        self._companion_pairing_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self._companion_pairing_label)
+
+        self._companion_fingerprint_label = QLabel("TLS SHA-256 fingerprint: —")
+        self._companion_fingerprint_label.setObjectName("fieldValue")
+        self._companion_fingerprint_label.setWordWrap(True)
+        self._companion_fingerprint_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self._companion_fingerprint_label)
+
+        self._companion_peer_label = QLabel("Android app: not connected")
+        self._companion_peer_label.setObjectName("mutedText")
+        layout.addWidget(self._companion_peer_label)
+
+        self._companion_metrics_label = QLabel(
+            "Companion address: —   ·   Latency: —   ·   Transfer: —"
+        )
+        self._companion_metrics_label.setObjectName("fieldValue")
+        self._companion_metrics_label.setWordWrap(True)
+        layout.addWidget(self._companion_metrics_label)
+
+        controls = QHBoxLayout()
+        self._companion_server_button = QPushButton("Start companion server")
+        self._companion_server_button.setObjectName("primaryButton")
+        self._companion_server_button.clicked.connect(self._toggle_companion_server)
+        controls.addWidget(self._companion_server_button)
+
+        self._companion_send_file_button = QPushButton("Send file to Android")
+        self._companion_send_file_button.setObjectName("secondaryButton")
+        self._companion_send_file_button.setEnabled(False)
+        self._companion_send_file_button.clicked.connect(
+            self.companion_send_file_requested.emit
+        )
+        controls.addWidget(self._companion_send_file_button)
+        forget_button = QPushButton("Forget paired phones")
+        forget_button.setObjectName("secondaryButton")
+        forget_button.clicked.connect(self.companion_forget_requested.emit)
+        controls.addWidget(forget_button)
+        layout.addLayout(controls)
+
+        self._clipboard_sync_checkbox = QCheckBox("Allow clipboard synchronization")
+        self._clipboard_sync_checkbox.toggled.connect(
+            lambda: self._emit_companion_permissions()
+        )
+        layout.addWidget(self._clipboard_sync_checkbox)
+
+        self._remote_control_checkbox = QCheckBox(
+            "Allow the paired Android app to control this PC"
+        )
+        self._remote_control_checkbox.toggled.connect(
+            lambda: self._emit_companion_permissions()
+        )
+        layout.addWidget(self._remote_control_checkbox)
+
+        self._share_pc_screen_checkbox = QCheckBox(
+            "Share this PC screen with the Android app"
+        )
+        self._share_pc_screen_checkbox.toggled.connect(
+            self.companion_screen_share_changed.emit
+        )
+        layout.addWidget(self._share_pc_screen_checkbox)
+
+        self._companion_remote_phone_checkbox = QCheckBox(
+            "Allow this PC to control the Android phone (enable Accessibility on Android too)"
+        )
+        self._companion_remote_phone_checkbox.toggled.connect(
+            lambda: self._emit_companion_permissions()
+        )
+        layout.addWidget(self._companion_remote_phone_checkbox)
+
+        self._companion_remote_text_edit = QLineEdit()
+        self._companion_remote_text_edit.setPlaceholderText(
+            "Text to type on the Android phone"
+        )
+        remote_text_row = QHBoxLayout()
+        remote_text_row.addWidget(self._companion_remote_text_edit, 1)
+        send_text_button = QPushButton("Send text")
+        send_text_button.setObjectName("secondaryButton")
+        send_text_button.clicked.connect(self._send_android_text)
+        remote_text_row.addWidget(send_text_button)
+        layout.addLayout(remote_text_row)
+
+        self._companion_screen_preview = _ScreenPreview(
+            "Phone screen preview appears here when shared."
+        )
+        self._companion_screen_preview.setObjectName("mutedText")
+        self._companion_screen_preview.setMinimumSize(320, 180)
+        self._companion_screen_preview.setMaximumHeight(360)
+        self._companion_screen_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._companion_screen_preview.clicked.connect(
+            self._on_companion_screen_clicked
+        )
+        layout.addWidget(self._companion_screen_preview)
+        return card
+
+    def _toggle_companion_server(self) -> None:
+        self.companion_server_toggle_requested.emit(
+            self._companion_server_button.text() == "Start companion server"
+        )
+
+    def _emit_companion_permissions(self) -> None:
+        self.companion_permissions_changed.emit(
+            self._clipboard_sync_checkbox.isChecked(),
+            self._remote_control_checkbox.isChecked(),
+            self._companion_remote_phone_checkbox.isChecked(),
+        )
+
+    def _on_companion_screen_clicked(self, x: float, y: float) -> None:
+        if not self._companion_remote_phone_checkbox.isChecked():
+            self.set_companion_status(
+                "Enable Windows-to-Android control and Android Accessibility first.",
+                is_error=True,
+            )
+            return
+        self.companion_android_input_requested.emit({"action": "tap", "x": x, "y": y})
+
+    def _send_android_text(self) -> None:
+        text = self._companion_remote_text_edit.text()
+        if not text:
+            return
+        if not self._companion_remote_phone_checkbox.isChecked():
+            self.set_companion_status(
+                "Enable Windows-to-Android control and Android Accessibility first.",
+                is_error=True,
+            )
+            return
+        self.companion_android_input_requested.emit({"action": "text", "text": text})
+        self._companion_remote_text_edit.clear()
 
     def _on_mode_combo_changed(self, index: int) -> None:
         if self._suppress_mode_combo or index < 0:
@@ -282,6 +481,7 @@ class HomePage(QWidget):
         mode = self._mode_combo.itemData(index)
         if mode in {"usb", "wifi"}:
             self._wifi_card.setVisible(mode == "wifi")
+            self._companion_card.setVisible(mode == "wifi")
             self.connection_mode_changed.emit(mode)
 
     def _on_wifi_service_selected(self, index: int) -> None:
@@ -330,6 +530,82 @@ class HomePage(QWidget):
             finally:
                 self._suppress_mode_combo = False
         self._wifi_card.setVisible(mode == "wifi")
+        self._companion_card.setVisible(mode == "wifi")
+
+    def set_companion_server(
+        self,
+        running: bool,
+        host: str | None = None,
+        port: int = 0,
+        pairing_code: str = "",
+        fingerprint: str = "",
+    ) -> None:
+        self._companion_server_button.setText(
+            "Stop companion server" if running else "Start companion server"
+        )
+        self._companion_send_file_button.setEnabled(
+            running and self._companion_peer_connected
+        )
+        self._companion_endpoint_label.setText(
+            f"Address: {host}:{port}" if running and host else "Address: —"
+        )
+        self._companion_pairing_label.setText(
+            f"Pairing code: {pairing_code}"
+            if running and pairing_code
+            else "Pairing code: —"
+        )
+        self._companion_fingerprint_label.setText(
+            f"TLS SHA-256 fingerprint: {fingerprint}"
+            if running and fingerprint
+            else "TLS SHA-256 fingerprint: —"
+        )
+        if not running:
+            self._companion_peer_connected = False
+            self._companion_peer_label.setText("Android app: not connected")
+            self.set_companion_metrics(None, None, None)
+
+    def set_companion_status(self, message: str, *, is_error: bool = False) -> None:
+        self._companion_status_label.setStyleSheet(
+            "color: #f27474;" if is_error else "color: #4ad295;"
+        )
+        self._companion_status_label.setText(message)
+
+    def set_companion_peer(self, name: str, connected: bool) -> None:
+        self._companion_peer_connected = connected
+        state = "connected" if connected else "disconnected"
+        self._companion_peer_label.setText(f"Android app: {name} ({state})")
+        self._companion_send_file_button.setEnabled(
+            connected and self._companion_server_button.text() == "Stop companion server"
+        )
+
+    def set_companion_metrics(
+        self,
+        host: str | None,
+        latency_ms: float | None,
+        transfer_bytes_per_second: float | None,
+    ) -> None:
+        host_text = host or "—"
+        latency_text = f"{latency_ms:.0f} ms" if latency_ms is not None else "—"
+        speed_text = self._format_transfer_rate(transfer_bytes_per_second)
+        self._companion_metrics_label.setText(
+            f"Companion address: {host_text}   ·   Latency: {latency_text}   ·   "
+            f"Transfer: {speed_text}"
+        )
+
+    def set_companion_screen_frame(self, frame: bytes) -> None:
+        image = QImage.fromData(frame)
+        if image.isNull():
+            self.set_companion_status(
+                "Received an invalid phone screen frame.", is_error=True
+            )
+            return
+        self._companion_screen_preview.setPixmap(
+            QPixmap.fromImage(image).scaled(
+                self._companion_screen_preview.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
 
     def set_wifi_values(self, host: str | None, port: int) -> None:
         self._wifi_host_edit.setText(host or "")
