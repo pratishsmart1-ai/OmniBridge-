@@ -147,9 +147,9 @@ class SettingsPage(QWidget):
         about_title = QLabel(f"About {APP_NAME}")
         about_title.setObjectName("cardTitle")
         about_text = QLabel(
-            f"{APP_NAME} v{APP_VERSION} (Phase 3: Input Controls, Screenshots & Shortcuts).\n"
+            f"{APP_NAME} v{APP_VERSION} (USB and Wi-Fi device connections).\n"
             f"Logs folder: {get_log_dir()}\n"
-            "DroidDesk uses your real Android phone over USB and does not run an emulator or store ADB keys."
+            "DroidDesk uses your real Android phone, does not run an emulator, and never saves Wi-Fi pairing codes."
         )
         about_text.setObjectName("mutedText")
         about_text.setWordWrap(True)
@@ -246,6 +246,9 @@ class SettingsPage(QWidget):
             log_level=self._config.log_level,
             screenshot_dir=self._config.screenshot_dir,
             device_profiles=dict(self._config.device_profiles),
+            connection_mode=self._config.connection_mode,
+            wifi_host=self._config.wifi_host,
+            wifi_port=self._config.wifi_port,
         ).normalized()
         self._config = updated
         self._feedback_label.setStyleSheet("color: #4ad295;")

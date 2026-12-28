@@ -23,10 +23,12 @@ from core.models import (
     ToolStatus,
 )
 from core.state import build_state_copy, select_device
+from core.wifi_adb import is_wifi_adb_serial, measure_adb_latency_ms
 
 logger = logging.getLogger(__name__)
 
 BATTERY_REFRESH_S = 30.0
+LATENCY_REFRESH_S = 5.0
 
 
 class DeviceMonitor(QThread):
@@ -42,6 +44,7 @@ class DeviceMonitor(QThread):
         poll_interval_ms: int = 2000,
         preferred_serial: str | None = None,
         parent=None,
+        connection_mode: str = "usb",
     ) -> None:
         super().__init__(parent)
         self._lock = threading.Lock()
@@ -52,6 +55,7 @@ class DeviceMonitor(QThread):
         self._scrcpy_path = scrcpy_path
         self._poll_interval_s = max(1.0, poll_interval_ms / 1000.0)
         self._preferred_serial = preferred_serial
+        self._connection_mode = connection_mode if connection_mode in {"usb", "wifi"} else "usb"
 
         self._last_state: ConnectionState | None = None
         self._last_error_code: str | None = None
@@ -62,6 +66,9 @@ class DeviceMonitor(QThread):
         # Details of the connected phone, so fixed properties are read only once.
         self._details: DeviceRecord | None = None
         self._battery_read_at = 0.0
+        self._latency_read_at = 0.0
+        self._latency_ms: float | None = None
+        self._latency_serial: str | None = None
 
         self._cached_adb: ToolStatus = ToolStatus(name="adb", found=False, source="missing")
         self._cached_scrcpy: ToolStatus = ToolStatus(name="scrcpy", found=False, source="missing")
@@ -71,12 +78,21 @@ class DeviceMonitor(QThread):
         adb_path: str | None,
         scrcpy_path: str | None,
         poll_interval_ms: int,
+        connection_mode: str | None = None,
     ) -> None:
         """Apply updated settings and trigger an immediate tool re-check."""
         with self._lock:
             self._adb_path = adb_path
             self._scrcpy_path = scrcpy_path
             self._poll_interval_s = max(1.0, poll_interval_ms / 1000.0)
+            if connection_mode in {"usb", "wifi"} and connection_mode != self._connection_mode:
+                self._connection_mode = connection_mode
+                self._details = None
+                self._had_connected_device = False
+                self._last_state = None
+                self._latency_ms = None
+                self._latency_read_at = 0.0
+                self._latency_serial = None
             self._force_tool_recheck = True
         self._wake_event.set()
 
@@ -127,7 +143,7 @@ class DeviceMonitor(QThread):
                     f"scrcpy detected ({snapshot.scrcpy_status.version or 'version unknown'})",
                 )
             else:
-                self._emit_activity("warning", "scrcpy not found. It will be needed for streaming in Phase 2.")
+                self._emit_activity("warning", "scrcpy not found. It is needed for screen mirroring.")
         elif snapshot.state != prev_state or snapshot.error_code != prev_err or cur_serial != prev_serial:
             level = "info"
             if snapshot.state == ConnectionState.CONNECTED:
@@ -162,6 +178,7 @@ class DeviceMonitor(QThread):
             adb_custom = self._adb_path
             scrcpy_custom = self._scrcpy_path
             preferred = self._preferred_serial
+            connection_mode = self._connection_mode
             recheck_tools = self._force_tool_recheck
             self._force_tool_recheck = False
 
@@ -180,6 +197,11 @@ class DeviceMonitor(QThread):
         adb_error: str | None = None
         if adb_status.found and adb_status.path:
             devices, adb_error = list_devices(adb_status.path)
+            devices = [
+                device
+                for device in devices
+                if is_wifi_adb_serial(device.serial) == (connection_mode == "wifi")
+            ]
 
         if self._stop_event.is_set():
             return
@@ -207,8 +229,13 @@ class DeviceMonitor(QThread):
                 selected_device=selected,
                 headline=f"Connecting to {selected.display_name}",
                 message="Reading device model, Android version, and battery level...",
-                next_step="Keep the USB cable connected for a moment.",
+                next_step=(
+                    "Keep the phone connected to the same Wi-Fi network."
+                    if connection_mode == "wifi"
+                    else "Keep the USB cable connected for a moment."
+                ),
                 error_code=None,
+                connection_mode=connection_mode,
             )
             self.snapshot_updated.emit(connecting_snapshot)
 
@@ -219,6 +246,18 @@ class DeviceMonitor(QThread):
                 return
             devices = [enriched if d.serial == enriched.serial else d for d in devices]
             selected = enriched
+            if connection_mode == "wifi":
+                if self._latency_serial != selected.serial:
+                    self._latency_ms = None
+                    self._latency_read_at = 0.0
+                    self._latency_serial = selected.serial
+                if time.monotonic() - self._latency_read_at >= LATENCY_REFRESH_S:
+                    self._latency_ms = measure_adb_latency_ms(adb_status.path, selected.serial)
+                    self._latency_read_at = time.monotonic()
+        else:
+            self._latency_ms = None
+            self._latency_read_at = 0.0
+            self._latency_serial = None
 
         state, headline, message, next_step, error_code = build_state_copy(
             adb_status=adb_status,
@@ -227,6 +266,7 @@ class DeviceMonitor(QThread):
             selected=selected,
             was_connected=self._had_connected_device,
             adb_error=adb_error,
+            connection_mode=connection_mode,
         )
 
         # Keep remembering a lost phone while nothing is plugged in.
@@ -243,6 +283,8 @@ class DeviceMonitor(QThread):
             message=message,
             next_step=next_step,
             error_code=error_code,
+            connection_mode=connection_mode,
+            latency_ms=self._latency_ms if state == ConnectionState.CONNECTED else None,
         )
         self._log_transitions(snapshot)
         self.snapshot_updated.emit(snapshot)

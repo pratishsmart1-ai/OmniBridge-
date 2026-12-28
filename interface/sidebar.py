@@ -58,8 +58,12 @@ class Sidebar(QFrame):
         self._nav_group.setExclusive(True)
         self._buttons: dict[str, QPushButton] = {}
 
-        # Implemented pages: Home, Desktop (Phase 2), Settings.
-        for key, label in (("home", "Home"), ("desktop", "Desktop"), ("settings", "Settings")):
+        for key, label in (
+            ("home", "Home"),
+            ("desktop", "Desktop"),
+            ("files", "File Transfer"),
+            ("settings", "Settings"),
+        ):
             btn = QPushButton(label)
             btn.setObjectName("navButton")
             btn.setCheckable(True)
@@ -94,7 +98,7 @@ class Sidebar(QFrame):
 
         layout.addWidget(pill)
 
-        version_label = QLabel(f"v{APP_VERSION} · Phase 3")
+        version_label = QLabel(f"v{APP_VERSION} · USB + Wi-Fi")
         version_label.setObjectName("mutedText")
         version_label.setContentsMargins(4, 6, 4, 0)
         layout.addWidget(version_label)

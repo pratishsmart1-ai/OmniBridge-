@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import shlex
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +40,7 @@ class TransferProgress:
     percentage: float
     filename: str
     status: str  # "transferring", "completed", "error", "cancelled"
+    bytes_per_second: float = 0.0
 
 
 # Regex to parse `ls -la` output on Android (busybox/toybox compatible).
@@ -58,7 +59,7 @@ class FileTransferWorker(QThread):
     """Background worker for a single ADB pull/push transfer with real progress."""
 
     progress = Signal(object)
-    finished = Signal(bool, str)
+    transfer_finished = Signal(bool, str)
 
     def __init__(
         self,
@@ -78,6 +79,10 @@ class FileTransferWorker(QThread):
         self._cancel = threading.Event()
         self._total_size = 0
         self._transferred = 0
+        self._last_progress_at = time.monotonic()
+        self._last_progress_bytes = 0
+        self._bytes_per_second = 0.0
+        self._remote_progress_path: str | None = None
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -107,7 +112,7 @@ class FileTransferWorker(QThread):
 
     def run(self) -> None:
         if not validate_serial(self._serial):
-            self.finished.emit(False, "Invalid device serial.")
+            self.transfer_finished.emit(False, "Invalid device serial.")
             return
 
         if self._direction == "pull":
@@ -116,6 +121,9 @@ class FileTransferWorker(QThread):
             self._total_size = self._get_local_size(self._source)
 
         filename = Path(self._source).name
+        if self._direction != "pull":
+            base = self._destination.rstrip("/")
+            self._remote_progress_path = f"{base}/{filename}" if base else f"/{filename}"
 
         try:
             if self._direction == "pull":
@@ -124,9 +132,18 @@ class FileTransferWorker(QThread):
                 self._push(filename)
         except Exception as exc:
             logger.exception("File transfer failed")
-            self.finished.emit(False, sanitize_message(str(exc)))
+            self.transfer_finished.emit(False, sanitize_message(str(exc)))
 
     def _emit_progress(self, filename: str, status: str) -> None:
+        now = time.monotonic()
+        elapsed = now - self._last_progress_at
+        if elapsed > 0:
+            self._bytes_per_second = max(
+                0.0,
+                (self._transferred - self._last_progress_bytes) / elapsed,
+            )
+        self._last_progress_at = now
+        self._last_progress_bytes = self._transferred
         if self._total_size > 0:
             pct = min(100.0, self._transferred / self._total_size * 100.0)
         else:
@@ -138,6 +155,7 @@ class FileTransferWorker(QThread):
                 percentage=pct,
                 filename=filename,
                 status=status,
+                bytes_per_second=self._bytes_per_second,
             )
         )
 
@@ -179,7 +197,7 @@ class FileTransferWorker(QThread):
                         dest.unlink()
                 except OSError:
                     pass
-                self.finished.emit(False, "Transfer cancelled.")
+                self.transfer_finished.emit(False, "Transfer cancelled.")
                 return
 
             self._transferred = self._get_local_size(str(dest))
@@ -194,11 +212,11 @@ class FileTransferWorker(QThread):
                 (stderr or "").strip() or f"adb pull exited with code {proc.returncode}."
             )
             self._emit_progress(filename, "error")
-            self.finished.emit(False, err)
+            self.transfer_finished.emit(False, err)
             return
 
         self._emit_progress(filename, "completed")
-        self.finished.emit(True, f"Downloaded {filename} to {dest}")
+        self.transfer_finished.emit(True, f"Downloaded {filename} to {dest}")
 
     def _push(self, filename: str) -> None:
         self._transferred = 0
@@ -228,14 +246,18 @@ class FileTransferWorker(QThread):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-                self.finished.emit(False, "Transfer cancelled.")
+                self.transfer_finished.emit(False, "Transfer cancelled.")
                 return
 
-            self._transferred = self._get_remote_size(self._destination)
+            self._transferred = self._get_remote_size(
+                self._remote_progress_path or self._destination
+            )
             self._emit_progress(filename, "transferring")
             self.msleep(200)
 
-        self._transferred = self._get_remote_size(self._destination)
+        self._transferred = self._get_remote_size(
+            self._remote_progress_path or self._destination
+        )
         _, stderr = proc.communicate()
 
         if proc.returncode != 0:
@@ -243,11 +265,11 @@ class FileTransferWorker(QThread):
                 (stderr or "").strip() or f"adb push exited with code {proc.returncode}."
             )
             self._emit_progress(filename, "error")
-            self.finished.emit(False, err)
+            self.transfer_finished.emit(False, err)
             return
 
         self._emit_progress(filename, "completed")
-        self.finished.emit(True, f"Uploaded {filename} to {self._destination}")
+        self.transfer_finished.emit(True, f"Uploaded {filename} to {self._destination}")
 
 
 class FileTransferQueue(QThread):
@@ -298,11 +320,9 @@ class FileTransferQueue(QThread):
                 source,
                 destination,
                 direction,
-                parent=self,
             )
             self._worker = worker
 
-            finished_event = threading.Event()
             result = [None]
 
             def on_progress(p: TransferProgress) -> None:
@@ -310,13 +330,11 @@ class FileTransferQueue(QThread):
 
             def on_finished(ok: bool, msg: str) -> None:
                 result[0] = (ok, msg)
-                finished_event.set()
 
             worker.progress.connect(on_progress)
-            worker.finished.connect(on_finished)
+            worker.transfer_finished.connect(on_finished)
 
-            worker.start()
-            finished_event.wait()
+            worker.run()
 
             if result[0] is not None:
                 ok, msg = result[0]
@@ -332,6 +350,14 @@ class FileTransferQueue(QThread):
 
         if self._cancel.is_set():
             self.all_finished.emit(
+                False,
+                f"Cancelled. {completed} completed, {failed} failed.",
+            )
+        else:
+            self.all_finished.emit(
+                True,
+                f"All transfers complete. {completed} succeeded, {failed} failed.",
+            )
 
 
 def list_android_directory(
@@ -384,7 +410,20 @@ def list_android_directory(
             continue
 
         base = remote_path.rstrip("/")
-        full_path = f"{base}/{name}" if base else name
+        full_path = f"{base}/{name}" if base else f"/{name}" if remote_path.startswith("/") else name
+        items.append(
+            AndroidFileItem(
+                name=name,
+                path=full_path,
+                is_dir=is_dir,
+                size=size,
+                modified=match.group("date"),
+                permissions=perms,
+            )
+        )
+
+    items.sort(key=lambda item: (not item.is_dir, item.name.lower()))
+    return items, None
 
 
 def make_android_directory(
@@ -431,25 +470,3 @@ def delete_android_path(
         err = sanitize_message((proc.stderr or proc.stdout or "").strip())
         return False, err or f"rm failed with code {proc.returncode}."
     return True, None
-
-        items.append(
-            AndroidFileItem(
-                name=name,
-                path=full_path,
-                is_dir=is_dir,
-                size=size,
-                modified=match.group("date"),
-                permissions=perms,
-            )
-        )
-
-    items.sort(key=lambda item: (not item.is_dir, item.name.lower()))
-    return items, None
-                False,
-                f"Cancelled. {completed} completed, {failed} failed.",
-            )
-        else:
-            self.all_finished.emit(
-                True,
-                f"All transfers complete. {completed} succeeded, {failed} failed.",
-            )

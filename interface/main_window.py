@@ -19,7 +19,16 @@ from core.models import ActivityEvent, ConnectionState, MonitorSnapshot
 from core.profiles import StreamSettings
 from core.scrcpy_manager import SCRCPY_EXIT_DISCONNECTED, ScrcpyManager
 from core.system_info import LaptopSpecs, read_laptop_specs
+from core.wifi_adb import (
+    connect_adb_device,
+    discover_adb_services,
+    disconnect_adb_device,
+    is_wifi_adb_serial,
+    pair_adb_device,
+    validate_private_address,
+)
 from interface.desktop_page import DesktopPage
+from interface.file_transfer_page import FileTransferPage
 from interface.home_page import HomePage
 from interface.settings_page import SettingsPage
 from interface.sidebar import Sidebar
@@ -86,6 +95,31 @@ class _KeyeventWorker(QThread):
         self.finished_result.emit(ok, err)
 
 
+class _WifiActionWorker(QThread):
+    """Runs ADB Wireless Debugging operations away from the UI thread."""
+
+    completed = Signal(str, object)
+
+    def __init__(self, adb_path: str, action: str, arguments: tuple, parent=None) -> None:
+        super().__init__(parent)
+        self._adb_path = adb_path
+        self._action = action
+        self._arguments = arguments
+
+    def run(self) -> None:
+        if self._action == "discover":
+            result = discover_adb_services(self._adb_path)
+        elif self._action == "pair":
+            result = pair_adb_device(self._adb_path, *self._arguments)
+        elif self._action == "connect":
+            result = connect_adb_device(self._adb_path, *self._arguments)
+        elif self._action == "disconnect":
+            result = disconnect_adb_device(self._adb_path, *self._arguments)
+        else:
+            raise ValueError(f"Unsupported Wi-Fi ADB action: {self._action}")
+        self.completed.emit(self._action, result)
+
+
 class MainWindow(QMainWindow):
     """Top-level DroidDesk window."""
 
@@ -94,6 +128,8 @@ class MainWindow(QMainWindow):
         self._config = config
         self._last_snapshot: MonitorSnapshot | None = None
         self._reconnect_serial: str | None = None
+        self._wifi_worker: _WifiActionWorker | None = None
+        self._transfer_bytes_per_second: float | None = None
 
         self.setWindowTitle(APP_NAME)
         self.resize(1040, 680)
@@ -109,16 +145,23 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(self._sidebar)
 
         self._stack = QStackedWidget()
-        self._home_page = HomePage()
+        self._home_page = HomePage(
+            connection_mode=config.connection_mode,
+            wifi_host=config.wifi_host,
+            wifi_port=config.wifi_port,
+        )
         self._desktop_page = DesktopPage(screenshot_dir=config.screenshot_dir)
+        self._file_page = FileTransferPage()
         self._settings_page = SettingsPage(config)
         self._pages = {
             "home": self._home_page,
             "desktop": self._desktop_page,
+            "files": self._file_page,
             "settings": self._settings_page,
         }
         self._stack.addWidget(self._home_page)
         self._stack.addWidget(self._desktop_page)
+        self._stack.addWidget(self._file_page)
         self._stack.addWidget(self._settings_page)
         root_layout.addWidget(self._stack, 1)
 
@@ -128,6 +171,7 @@ class MainWindow(QMainWindow):
             scrcpy_path=config.scrcpy_path,
             poll_interval_ms=config.poll_interval_ms,
             preferred_serial=config.preferred_serial,
+            connection_mode=config.connection_mode,
             parent=self,
         )
 
@@ -139,12 +183,18 @@ class MainWindow(QMainWindow):
         self._home_page.refresh_requested.connect(self._monitor.request_refresh)
         self._home_page.open_settings_requested.connect(lambda: self._switch_page("settings"))
         self._home_page.device_selected.connect(self._on_device_selected)
+        self._home_page.connection_mode_changed.connect(self._on_connection_mode_changed)
+        self._home_page.wifi_discover_requested.connect(self._on_wifi_discover_requested)
+        self._home_page.wifi_pair_requested.connect(self._on_wifi_pair_requested)
+        self._home_page.wifi_connect_requested.connect(self._on_wifi_connect_requested)
+        self._home_page.wifi_disconnect_requested.connect(self._on_wifi_disconnect_requested)
         self._desktop_page.start_requested.connect(self._on_start_stream)
         self._desktop_page.stop_requested.connect(self._on_stop_stream)
         self._desktop_page.settings_changed.connect(self._on_stream_settings_changed)
         self._desktop_page.screenshot_requested.connect(self._on_screenshot_requested)
         self._desktop_page.screenshot_folder_changed.connect(self._on_screenshot_folder_changed)
         self._desktop_page.keyevent_requested.connect(self._on_keyevent_requested)
+        self._file_page.transfer_rate_changed.connect(self._on_transfer_rate_changed)
         self._settings_page.config_saved.connect(self._on_config_saved)
         self._settings_page.restore_defaults_requested.connect(self._on_restore_defaults)
 
@@ -173,6 +223,8 @@ class MainWindow(QMainWindow):
         if page is not None:
             self._stack.setCurrentWidget(page)
             self._sidebar.set_active_page(key)
+            if key == "files":
+                self._file_page.refresh_android()
 
     def _display_snapshot(self, snapshot: MonitorSnapshot) -> MonitorSnapshot:
         """Overlay STREAMING state while scrcpy is actively mirroring the selected phone."""
@@ -192,10 +244,23 @@ class MainWindow(QMainWindow):
         return snapshot
 
     def _on_snapshot_updated(self, snapshot: MonitorSnapshot) -> None:
+        if snapshot.connection_mode != self._config.connection_mode:
+            return
         self._last_snapshot = snapshot
         shown = self._display_snapshot(snapshot)
         self._sidebar.set_connection_state(shown.state)
         self._home_page.update_snapshot(shown)
+        self._home_page.set_connection_mode(snapshot.connection_mode)
+        wifi_host = None
+        if snapshot.selected_device is not None and is_wifi_adb_serial(snapshot.selected_device.serial):
+            wifi_host = snapshot.selected_device.serial.rsplit(":", 1)[0]
+        elif snapshot.connection_mode == "wifi":
+            wifi_host = self._config.wifi_host
+        self._home_page.set_wifi_metrics(
+            wifi_host,
+            snapshot.latency_ms,
+            self._transfer_bytes_per_second,
+        )
 
         device = snapshot.selected_device
         if device is not None:
@@ -211,6 +276,7 @@ class MainWindow(QMainWindow):
             streaming=self._scrcpy.is_running,
             waiting_reconnect=self._reconnect_serial is not None,
         )
+        self._file_page.set_context(device=device, adb_status=snapshot.adb_status)
 
         # Auto-restart streaming if the phone that was streaming disconnected and came back.
         if (
@@ -231,10 +297,118 @@ class MainWindow(QMainWindow):
     def _on_activity_logged(self, event: ActivityEvent) -> None:
         self._home_page.append_activity(event)
 
+    def _on_transfer_rate_changed(self, rate: object) -> None:
+        self._transfer_bytes_per_second = rate if isinstance(rate, (int, float)) else None
+        snapshot = self._last_snapshot
+        host = None
+        if snapshot is not None:
+            if snapshot.selected_device is not None and is_wifi_adb_serial(snapshot.selected_device.serial):
+                host = snapshot.selected_device.serial.rsplit(":", 1)[0]
+            elif snapshot.connection_mode == "wifi":
+                host = self._config.wifi_host
+            self._home_page.set_wifi_metrics(host, snapshot.latency_ms, self._transfer_bytes_per_second)
+
     def _on_device_selected(self, serial: str) -> None:
         self._config.preferred_serial = serial
         save_config(self._config)
         self._monitor.set_preferred_serial(serial)
+
+    def _on_connection_mode_changed(self, mode: str) -> None:
+        if mode not in {"usb", "wifi"}:
+            return
+        self._config.connection_mode = mode
+        save_config(self._config)
+        self._monitor.update_config(
+            adb_path=self._config.adb_path,
+            scrcpy_path=self._config.scrcpy_path,
+            poll_interval_ms=self._config.poll_interval_ms,
+            connection_mode=mode,
+        )
+
+    def _adb_path_for_wifi(self) -> str | None:
+        snapshot = self._last_snapshot
+        if snapshot is not None and snapshot.adb_status.found:
+            return snapshot.adb_status.path
+        return None
+
+    def _start_wifi_action(self, action: str, arguments: tuple = ()) -> None:
+        if self._wifi_worker is not None and self._wifi_worker.isRunning():
+            self._home_page.set_wifi_status("A Wi-Fi ADB operation is already running.", is_error=True)
+            return
+        adb_path = self._adb_path_for_wifi()
+        if not adb_path:
+            self._home_page.set_wifi_status("ADB is unavailable. Configure or install ADB first.", is_error=True)
+            return
+        worker = _WifiActionWorker(adb_path, action, arguments, parent=self)
+        self._wifi_worker = worker
+        worker.completed.connect(self._on_wifi_action_completed)
+        worker.finished.connect(self._on_wifi_worker_finished)
+        self._home_page.set_wifi_busy(True)
+        self._track_worker(worker)
+
+    def _on_wifi_discover_requested(self) -> None:
+        self._home_page.set_wifi_status("Searching local ADB TLS services...")
+        self._start_wifi_action("discover")
+
+    def _on_wifi_pair_requested(self, host: str, port: int, code: str) -> None:
+        self._home_page.set_wifi_status("Pairing with Android Wireless Debugging...")
+        self._start_wifi_action("pair", (host, port, code))
+
+    def _on_wifi_connect_requested(self, host: str, port: int) -> None:
+        try:
+            normalized_host = validate_private_address(host)
+            if not 1 <= port <= 65535:
+                raise ValueError("Enter a valid port number between 1 and 65535.")
+        except ValueError as exc:
+            self._home_page.set_wifi_status(str(exc), is_error=True)
+            return
+
+        self._config.connection_mode = "wifi"
+        self._config.wifi_host = normalized_host
+        self._config.wifi_port = port
+        self._home_page.set_connection_mode("wifi")
+        self._home_page.set_wifi_values(normalized_host, port)
+        save_config(self._config)
+        self._monitor.update_config(
+            adb_path=self._config.adb_path,
+            scrcpy_path=self._config.scrcpy_path,
+            poll_interval_ms=self._config.poll_interval_ms,
+            connection_mode="wifi",
+        )
+        self._home_page.set_wifi_status("Connecting to the paired Android device...")
+        self._start_wifi_action("connect", (normalized_host, port))
+
+    def _on_wifi_disconnect_requested(self, host: str, port: int) -> None:
+        self._home_page.set_wifi_status("Disconnecting the selected Wi-Fi ADB endpoint...")
+        self._start_wifi_action("disconnect", (host, port))
+
+    def _on_wifi_action_completed(self, action: str, result: object) -> None:
+        if action == "discover":
+            services, error = result
+            if error:
+                self._home_page.set_wifi_status(str(error), is_error=True, services=[])
+            elif services:
+                self._home_page.set_wifi_status(
+                    f"Found {len(services)} local ADB TLS service(s). Select a pairing or connection port.",
+                    services=services,
+                )
+            else:
+                self._home_page.set_wifi_status(
+                    "No local ADB TLS services found. Enable Wireless Debugging and try Discover again.",
+                    services=[],
+                )
+            return
+
+        ok, message = result
+        self._home_page.set_wifi_status(str(message), is_error=not ok)
+        level = "success" if ok else "error"
+        self._home_page.append_activity(ActivityEvent.now(level, str(message)))
+        if action in {"connect", "disconnect"}:
+            self._monitor.request_refresh()
+
+    def _on_wifi_worker_finished(self) -> None:
+        self._wifi_worker = None
+        self._home_page.set_wifi_busy(False)
 
     def _on_stream_settings_changed(self, serial: str, settings: StreamSettings) -> None:
         self._config.set_device_settings(serial, settings)
@@ -379,6 +553,7 @@ class MainWindow(QMainWindow):
             adb_path=self._config.adb_path,
             scrcpy_path=self._config.scrcpy_path,
             poll_interval_ms=self._config.poll_interval_ms,
+            connection_mode=self._config.connection_mode,
         )
 
     def _on_restore_defaults(self) -> None:
@@ -389,7 +564,10 @@ class MainWindow(QMainWindow):
             adb_path=defaults.adb_path,
             scrcpy_path=defaults.scrcpy_path,
             poll_interval_ms=defaults.poll_interval_ms,
+            connection_mode=defaults.connection_mode,
         )
+        self._home_page.set_connection_mode(defaults.connection_mode)
+        self._home_page.set_wifi_values(defaults.wifi_host, defaults.wifi_port)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Stop scrcpy and the background monitor cleanly before exiting."""
@@ -403,5 +581,6 @@ class MainWindow(QMainWindow):
         self._specs_worker.wait()
         for worker in list(self._active_workers):
             worker.wait()
+        self._file_page.wait_for_workers()
         self._monitor.wait()
         super().closeEvent(event)

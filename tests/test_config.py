@@ -119,3 +119,16 @@ def test_per_phone_stream_settings_roundtrip(tmp_path: Path) -> None:
     # Unseen phone gets defaults
     c = loaded.get_device_settings("UNKNOWN_PHONE")
     assert c == StreamSettings()
+
+
+def test_wifi_connection_settings_roundtrip_and_normalization(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "settings.json"
+    cfg = AppConfig(connection_mode="wifi", wifi_host=" 192.168.1.8 ", wifi_port=45678)
+    assert save_config(cfg, cfg_path)
+
+    loaded = load_config(cfg_path)
+    assert loaded.connection_mode == "wifi"
+    assert loaded.wifi_host == "192.168.1.8"
+    assert loaded.wifi_port == 45678
+
+    assert AppConfig(connection_mode="other", wifi_host="8.8.8.8", wifi_port=0).normalized() == AppConfig()

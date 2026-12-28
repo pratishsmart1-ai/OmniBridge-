@@ -1,4 +1,4 @@
-"""Home dashboard page displaying connection state, device details, tool readiness, and activity."""
+"""Home dashboard page for USB and Wi-Fi connections, device status, and activity."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QLineEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -27,6 +28,7 @@ from core.models import (
     ToolStatus,
 )
 from core.system_info import LaptopSpecs, format_ram_gb
+from core.wifi_adb import WifiAdbService
 
 _MAX_ACTIVITY_ITEMS = 40
 
@@ -43,15 +45,28 @@ _BADGE_STYLES = {
 
 
 class HomePage(QWidget):
-    """Main dashboard view for Phase 1 connection and device diagnostics."""
+    """Main dashboard view for USB and Wi-Fi connections and device diagnostics."""
 
     refresh_requested = Signal()
     open_settings_requested = Signal()
     device_selected = Signal(str)
+    connection_mode_changed = Signal(str)
+    wifi_discover_requested = Signal()
+    wifi_pair_requested = Signal(str, int, str)
+    wifi_connect_requested = Signal(str, int)
+    wifi_disconnect_requested = Signal(str, int)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        connection_mode: str = "usb",
+        wifi_host: str | None = None,
+        wifi_port: int = 5555,
+    ) -> None:
         super().__init__(parent)
         self._suppress_device_combo = False
+        self._suppress_mode_combo = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -73,7 +88,7 @@ class HomePage(QWidget):
         title_col.setSpacing(2)
         title = QLabel("Home")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("USB phone connection, device details, and tool status.")
+        subtitle = QLabel("Manage USB and Wi-Fi phone connections, device details, and tool status.")
         subtitle.setObjectName("pageSubtitle")
         title_col.addWidget(title)
         title_col.addWidget(subtitle)
@@ -85,6 +100,18 @@ class HomePage(QWidget):
         self._device_combo.currentIndexChanged.connect(self._on_device_combo_changed)
         header.addWidget(self._device_combo, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        mode_label = QLabel("Connection")
+        mode_label.setObjectName("fieldLabel")
+        header.addWidget(mode_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._mode_combo = QComboBox()
+        self._mode_combo.addItem("USB Connection", "usb")
+        self._mode_combo.addItem("Wi-Fi Connection", "wifi")
+        self._mode_combo.setCurrentIndex(
+            max(0, self._mode_combo.findData(connection_mode))
+        )
+        self._mode_combo.currentIndexChanged.connect(self._on_mode_combo_changed)
+        header.addWidget(self._mode_combo, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self._refresh_btn = QPushButton("Refresh")
         self._refresh_btn.setObjectName("secondaryButton")
         self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -92,6 +119,9 @@ class HomePage(QWidget):
         header.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         layout.addLayout(header)
+        self._wifi_card = self._build_wifi_card(wifi_host, wifi_port)
+        self._wifi_card.setVisible(connection_mode == "wifi")
+        layout.addWidget(self._wifi_card)
 
         # Hero connection card
         hero = QFrame()
@@ -107,7 +137,7 @@ class HomePage(QWidget):
         badge_row.addStretch(1)
         hero_layout.addLayout(badge_row)
 
-        self._hero_headline = QLabel("Checking ADB and USB devices...")
+        self._hero_headline = QLabel("Checking ADB and connected devices...")
         self._hero_headline.setObjectName("heroHeadline")
         self._hero_headline.setWordWrap(True)
         hero_layout.addWidget(self._hero_headline)
@@ -151,6 +181,211 @@ class HomePage(QWidget):
         layout.addStretch(1)
 
         self._apply_badge_style(ConnectionState.CONNECTING)
+
+    def _build_wifi_card(self, host: str | None, port: int) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+
+        title = QLabel("Android Wireless Debugging")
+        title.setObjectName("cardTitle")
+        layout.addWidget(title)
+
+        instructions = QLabel(
+            "Connect both devices to the same private network. On Android, open "
+            "Developer options → Wireless debugging → Pair device with pairing code. "
+            "ADB uses Android's TLS pairing; DroidDesk does not save the pairing code."
+        )
+        instructions.setObjectName("mutedText")
+        instructions.setWordWrap(True)
+        layout.addWidget(instructions)
+
+        self._wifi_services_combo = QComboBox()
+        self._wifi_services_combo.addItem("Discovered ADB TLS endpoints")
+        self._wifi_services_combo.currentIndexChanged.connect(self._on_wifi_service_selected)
+        layout.addWidget(self._wifi_services_combo)
+
+        form = QGridLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+
+        self._wifi_host_edit = QLineEdit(host or "")
+        self._wifi_host_edit.setPlaceholderText("Phone private IPv4 address (e.g. 192.168.1.20)")
+        form.addWidget(QLabel("Phone IP"), 0, 0)
+        form.addWidget(self._wifi_host_edit, 0, 1)
+
+        self._wifi_pair_port_edit = QLineEdit()
+        self._wifi_pair_port_edit.setPlaceholderText("Pairing port")
+        form.addWidget(QLabel("Pairing port"), 1, 0)
+        form.addWidget(self._wifi_pair_port_edit, 1, 1)
+
+        self._wifi_code_edit = QLineEdit()
+        self._wifi_code_edit.setPlaceholderText("Six-digit code from Android")
+        self._wifi_code_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addWidget(QLabel("Pairing code"), 2, 0)
+        form.addWidget(self._wifi_code_edit, 2, 1)
+
+        self._wifi_connect_port_edit = QLineEdit(str(port) if port else "")
+        self._wifi_connect_port_edit.setPlaceholderText("Wireless debugging port")
+        form.addWidget(QLabel("Connection port"), 3, 0)
+        form.addWidget(self._wifi_connect_port_edit, 3, 1)
+        layout.addLayout(form)
+
+        buttons = QHBoxLayout()
+        self._wifi_discover_btn = QPushButton("Discover")
+        self._wifi_discover_btn.setObjectName("secondaryButton")
+        self._wifi_discover_btn.clicked.connect(self.wifi_discover_requested.emit)
+        buttons.addWidget(self._wifi_discover_btn)
+
+        self._wifi_pair_btn = QPushButton("Pair")
+        self._wifi_pair_btn.setObjectName("secondaryButton")
+        self._wifi_pair_btn.clicked.connect(self._on_wifi_pair_clicked)
+        buttons.addWidget(self._wifi_pair_btn)
+
+        self._wifi_connect_btn = QPushButton("Connect / Reconnect")
+        self._wifi_connect_btn.setObjectName("primaryButton")
+        self._wifi_connect_btn.clicked.connect(self._on_wifi_connect_clicked)
+        buttons.addWidget(self._wifi_connect_btn)
+
+        self._wifi_disconnect_btn = QPushButton("Disconnect")
+        self._wifi_disconnect_btn.setObjectName("secondaryButton")
+        self._wifi_disconnect_btn.clicked.connect(self._on_wifi_disconnect_clicked)
+        buttons.addWidget(self._wifi_disconnect_btn)
+        layout.addLayout(buttons)
+
+        self._wifi_metrics_label = QLabel("Wi-Fi address: —   ·   Latency: —   ·   Transfer: —")
+        self._wifi_metrics_label.setObjectName("fieldValue")
+        self._wifi_metrics_label.setWordWrap(True)
+        layout.addWidget(self._wifi_metrics_label)
+
+        self._wifi_status_label = QLabel("")
+        self._wifi_status_label.setObjectName("mutedText")
+        self._wifi_status_label.setWordWrap(True)
+        layout.addWidget(self._wifi_status_label)
+
+        limits = QLabel(
+            "This mode supports Android screen mirroring/control and file transfer. "
+            "Windows-screen sharing to Android and Android-to-Windows remote control "
+            "require a separate Android companion app. Use the current port shown in "
+            "Wireless debugging, not the legacy adb tcpip port."
+        )
+        limits.setObjectName("mutedText")
+        limits.setWordWrap(True)
+        layout.addWidget(limits)
+        return card
+
+    def _on_mode_combo_changed(self, index: int) -> None:
+        if self._suppress_mode_combo or index < 0:
+            return
+        mode = self._mode_combo.itemData(index)
+        if mode in {"usb", "wifi"}:
+            self._wifi_card.setVisible(mode == "wifi")
+            self.connection_mode_changed.emit(mode)
+
+    def _on_wifi_service_selected(self, index: int) -> None:
+        if index <= 0:
+            return
+        service = self._wifi_services_combo.itemData(index)
+        if not isinstance(service, WifiAdbService):
+            return
+        self._wifi_host_edit.setText(service.host)
+        port_edit = self._wifi_pair_port_edit if service.is_pairing else self._wifi_connect_port_edit
+        port_edit.setText(str(service.port))
+
+    def _read_wifi_endpoint(self, port_edit: QLineEdit) -> tuple[str, int] | None:
+        host = self._wifi_host_edit.text().strip()
+        try:
+            port = int(port_edit.text().strip())
+        except ValueError:
+            self.set_wifi_status("Enter a valid port number.", is_error=True)
+            return None
+        return host, port
+
+    def _on_wifi_pair_clicked(self) -> None:
+        endpoint = self._read_wifi_endpoint(self._wifi_pair_port_edit)
+        if endpoint is None:
+            return
+        code = self._wifi_code_edit.text()
+        self._wifi_code_edit.clear()
+        self.wifi_pair_requested.emit(endpoint[0], endpoint[1], code)
+
+    def _on_wifi_connect_clicked(self) -> None:
+        endpoint = self._read_wifi_endpoint(self._wifi_connect_port_edit)
+        if endpoint is not None:
+            self.wifi_connect_requested.emit(*endpoint)
+
+    def _on_wifi_disconnect_clicked(self) -> None:
+        endpoint = self._read_wifi_endpoint(self._wifi_connect_port_edit)
+        if endpoint is not None:
+            self.wifi_disconnect_requested.emit(*endpoint)
+
+    def set_connection_mode(self, mode: str) -> None:
+        index = self._mode_combo.findData(mode)
+        if index >= 0 and self._mode_combo.currentIndex() != index:
+            self._suppress_mode_combo = True
+            try:
+                self._mode_combo.setCurrentIndex(index)
+            finally:
+                self._suppress_mode_combo = False
+        self._wifi_card.setVisible(mode == "wifi")
+
+    def set_wifi_values(self, host: str | None, port: int) -> None:
+        self._wifi_host_edit.setText(host or "")
+        self._wifi_connect_port_edit.setText(str(port) if port else "")
+
+    def set_wifi_busy(self, busy: bool) -> None:
+        for button in (
+            self._wifi_discover_btn,
+            self._wifi_pair_btn,
+            self._wifi_connect_btn,
+            self._wifi_disconnect_btn,
+        ):
+            button.setEnabled(not busy)
+
+    def set_wifi_status(
+        self,
+        message: str,
+        *,
+        is_error: bool = False,
+        services: list[WifiAdbService] | None = None,
+    ) -> None:
+        self._wifi_status_label.setStyleSheet("color: #f27474;" if is_error else "color: #4ad295;")
+        self._wifi_status_label.setText(message)
+        if services is None:
+            return
+        self._wifi_services_combo.clear()
+        self._wifi_services_combo.addItem("Discovered ADB TLS endpoints")
+        for service in services:
+            kind = "Pairing" if service.is_pairing else "Connect"
+            self._wifi_services_combo.addItem(
+                f"{service.name} · {kind} · {service.endpoint}",
+                service,
+            )
+
+    def set_wifi_metrics(
+        self,
+        host: str | None,
+        latency_ms: float | None,
+        transfer_bytes_per_second: float | None = None,
+    ) -> None:
+        ip_text = host or "—"
+        latency_text = f"{latency_ms:.0f} ms" if latency_ms is not None else "—"
+        speed_text = self._format_transfer_rate(transfer_bytes_per_second)
+        self._wifi_metrics_label.setText(
+            f"Wi-Fi address: {ip_text}   ·   Latency: {latency_text}   ·   Transfer: {speed_text}"
+        )
+
+    @staticmethod
+    def _format_transfer_rate(rate: float | None) -> str:
+        if rate is None or rate <= 0:
+            return "—"
+        if rate >= 1024 * 1024:
+            return f"{rate / (1024 * 1024):.1f} MB/s"
+        if rate >= 1024:
+            return f"{rate / 1024:.1f} KB/s"
+        return f"{rate:.0f} B/s"
 
     def _build_device_card(self) -> QFrame:
         card = QFrame()
@@ -214,7 +449,7 @@ class HomePage(QWidget):
         self._scrcpy_tag, self._scrcpy_detail = self._add_tool_row(vbox, "scrcpy (screen mirroring)")
 
         note = QLabel(
-            "Note: DroidDesk mirrors your real phone over USB — it is not an emulator. "
+            "DroidDesk mirrors your real phone over USB or Wi-Fi — it is not an emulator. "
             "Some apps block screen capture and may appear black."
         )
         note.setObjectName("mutedText")

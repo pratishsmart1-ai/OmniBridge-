@@ -1,27 +1,49 @@
-<<<<<<< HEAD
 # DroidDesk
 
-> **Your Phone. Your Laptop. One Computer.**
+> Your phone and Windows PC, connected over USB or a local Wi-Fi network.
 
-DroidDesk is a Windows desktop dashboard for using your Android phone from your laptop over a USB cable. It uses your real phone — it is **not** an emulator.
+DroidDesk is a Windows desktop app for working with a real Android device. USB
+connections use ADB. Wi-Fi connections use Android Wireless Debugging and ADB's
+TLS pairing; DroidDesk does not start a public-facing control server.
 
-## Current Status: Phase 1 (Foundation)
+## Features
 
-Implemented in Phase 1:
-- PySide6 dark-themed dashboard (Home and Settings pages)
-- Automatic ADB and scrcpy detection (system `PATH`, common Windows folders, and custom paths)
-- Background `QThread` device monitoring (never blocks the UI thread)
-- Multi-device selector when more than one phone is attached
-- Clear connection states: `No device`, `Device detected`, `Authorization required`, `Connecting`, `Connected`, `Disconnected`, `Error` (`Streaming` state reserved for Phase 2)
-- Real device details from ADB: model, manufacturer, Android version, API level, battery level and charging state
-- Live Recent Activity log and rotating log file in `%APPDATA%\DroidDesk\logs\droiddesk.log`
-- Persistent settings in `%APPDATA%\DroidDesk\settings.json` with Restore Defaults
+- USB and Android Wireless Debugging connection modes
+- Local ADB TLS service discovery, secure pairing, and manual private IPv4 entry
+- Android screen mirroring and Windows-to-Android control through scrcpy
+- Two-way file transfer through ADB
+- Clipboard synchronization through scrcpy
+- Connection state, Wi-Fi address, ADB round-trip latency, transfer progress/speed,
+  and reconnect controls
+- Device details, screenshots, settings, and activity log
 
-Not yet built (hidden from the UI until implemented):
-- Phase 2: scrcpy screen streaming, audio, fullscreen, reconnect
-- Phase 3: input controls, clipboard, screenshot, rotation
-- Phase 4: file manager and app launcher
-- Phase 5+: gaming mode, touch mapping, tethering guide, virtual display
+Wi-Fi features require Android 11 or later with Wireless Debugging available.
+Pairing and connection ports are assigned by Android and can change; do not
+assume they are both `5555`.
+
+### Not included
+
+This repository has no Android companion app. As a result, Windows-screen sharing
+to Android and Android-to-Windows remote input are not supported by this
+ADB-based implementation. A Kotlin companion app and a separate authenticated
+communication protocol would be needed for those directions. DroidDesk does not
+show controls for those unavailable features.
+
+## Security and network requirements
+
+- Keep the Windows PC and phone on the same trusted local network.
+- Enter only a private IPv4 address. Public, loopback, multicast, and invalid
+  addresses are rejected.
+- On Android, enable **Developer options → Wireless debugging** and approve
+  pairing on the phone. ADB Wireless Debugging supplies TLS transport and pairing;
+  DroidDesk does not save the pairing code.
+- Disabling Wireless Debugging or changing networks may disconnect the phone.
+  Switch to Wi-Fi mode and choose **Connect / Reconnect** to reconnect.
+- ADB and scrcpy run on the Windows PC. The app does not create a listening
+  WebSocket or file-transfer server.
+
+USB remains available in **USB Connection** mode and does not require Wi-Fi
+pairing.
 
 ## Dependencies
 
@@ -29,20 +51,18 @@ Not yet built (hidden from the UI until implemented):
 - `PySide6>=6.7.0`
 - `pytest>=8.0.0` (for tests)
 - Android Platform Tools (`adb.exe`)
-- `scrcpy` (needed starting in Phase 2)
+- `scrcpy` (for screen mirroring and remote input)
 
 ## Install
 
 ```powershell
-# 1. Install Python dependencies
 python -m pip install -r requirements.txt
-
-# 2. Install ADB (Android Platform Tools) and scrcpy via winget (recommended on Windows 11)
 winget install Google.PlatformTools
 winget install Genymobile.scrcpy
 ```
 
-If you prefer not to add them to `PATH`, download the official zips, extract them, and set the full paths to `adb.exe` and `scrcpy.exe` inside DroidDesk **Settings**.
+If ADB or scrcpy is not on `PATH`, set the executable paths in DroidDesk
+**Settings**.
 
 ## Run
 
@@ -50,12 +70,27 @@ If you prefer not to add them to `PATH`, download the official zips, extract the
 python main.py
 ```
 
-## Run Automated Tests
+## Connect over Wi-Fi
+
+1. Connect the phone and PC to the same private Wi-Fi network.
+2. On Android, open **Developer options → Wireless debugging**.
+3. In DroidDesk **Home**, choose **Wi-Fi Connection** and select **Discover**.
+4. On Android, choose **Pair device with pairing code**. Select the discovered
+   **Pairing** endpoint (or enter its private IP and pairing port), enter the
+   displayed six-digit code in DroidDesk, and select **Pair**. Approve any
+   confirmation shown by Android.
+5. Discover again if needed, select the **Connect** endpoint to fill in Android's
+   current connection port, and select **Connect / Reconnect**. You can also enter
+   the private IP and connection port manually.
+6. Once connected, use **Desktop** for scrcpy and **File Transfer** for uploads
+   and downloads. Clipboard sync is provided by scrcpy while mirroring.
+
+Pairing and connection use separate Android-assigned ports. Pairing does not
+automatically connect the device. Use the current connection port shown by
+Wireless Debugging; do not use the legacy `adb tcpip 5555` mode.
+
+## Tests
 
 ```powershell
 python -m pytest -v
 ```
-=======
-# OmniBridge-
-Connect your Android phone to Windows with USB and Wi-Fi. Features include screen mirroring, remote control, file transfer, and seamless device integration.
->>>>>>> origin/main

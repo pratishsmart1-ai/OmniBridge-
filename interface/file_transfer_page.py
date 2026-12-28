@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -11,14 +10,12 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QProgressBar,
+    QScrollArea,
     QSplitter,
     QTreeWidget,
     QTreeWidgetItem,
@@ -26,18 +23,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.adb import run_adb
 from core.file_transfer import (
     AndroidFileItem,
+    FileTransferQueue,
+    TransferProgress,
     delete_android_path,
     list_android_directory,
     make_android_directory,
-    TransferProgress,
-    FileTransferQueue,
 )
 from core.models import DeviceRecord, ToolStatus
-
-logger = __import__("logging").getLogger(__name__)
 
 
 def _format_size(size_bytes: int) -> str:
@@ -52,6 +46,26 @@ def _format_size(size_bytes: int) -> str:
 
 def _file_icon(is_dir: bool) -> str:
     return "\U0001F4C1" if is_dir else "\U0001F4C4"
+
+
+class _AndroidDirectoryWorker(QThread):
+    """Lists one Android directory without blocking the interface."""
+
+    result_ready = Signal(str, str, object, object)
+
+    def __init__(self, adb_path: str, serial: str, remote_path: str, parent=None) -> None:
+        super().__init__(parent)
+        self._adb_path = adb_path
+        self._serial = serial
+        self._remote_path = remote_path
+
+    def run(self) -> None:
+        items, error = list_android_directory(
+            self._adb_path,
+            self._serial,
+            self._remote_path,
+        )
+        self.result_ready.emit(self._serial, self._remote_path, items, error)
 
 
 class _FileTreeWidget(QTreeWidget):
@@ -71,7 +85,7 @@ class _FileTreeWidget(QTreeWidget):
         self.setRootIsDecorated(True)
         self.itemDoubleClicked.connect(self._on_double_clicked)
 
-    def _on_double_clicked(self, item: QTreeWidgetItem, column: int) -> None:
+    def _on_double_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
         data = item.data(0, Qt.ItemDataRole.UserRole)
         if data is None:
             return
@@ -119,6 +133,8 @@ class _FileTreeWidget(QTreeWidget):
 class FileTransferPage(QWidget):
     """Two-panel file transfer page."""
 
+    transfer_rate_changed = Signal(object)  # bytes per second | None
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._device: DeviceRecord | None = None
@@ -126,6 +142,8 @@ class FileTransferPage(QWidget):
         self._current_android_path = "/sdcard"
         self._current_local_path = str(Path.home())
         self._transfer_queue: QThread | None = None
+        self._directory_worker: _AndroidDirectoryWorker | None = None
+        self._pending_android_refresh = False
         self._build_ui()
         self._refresh_android()
         self._refresh_local()
@@ -144,7 +162,7 @@ class FileTransferPage(QWidget):
         scroll.setWidget(container)
         title = QLabel("File Transfer")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Copy files between your Android phone and laptop over USB.")
+        subtitle = QLabel("Copy files between your Android phone and laptop over USB or Wi-Fi.")
         subtitle.setObjectName("pageSubtitle")
         layout.addWidget(title)
         layout.addWidget(subtitle)
@@ -299,6 +317,7 @@ class FileTransferPage(QWidget):
         device: DeviceRecord | None,
         adb_status: ToolStatus,
     ) -> None:
+        old_serial = self._device.serial if self._device is not None else None
         self._device = device
         self._adb_status = adb_status
         ready = (
@@ -307,28 +326,58 @@ class FileTransferPage(QWidget):
             and adb_status.found
             and adb_status.path is not None
         )
-        self._download_btn.setEnabled(ready)
-        self._upload_btn.setEnabled(ready)
-        self._android_mkdir_btn.setEnabled(ready)
-        self._android_delete_btn.setEnabled(ready)
-        self._android_refresh_btn.setEnabled(ready)
+        busy = self._transfer_queue is not None and self._transfer_queue.isRunning()
+        if busy and (not ready or device.serial != old_serial):
+            self._transfer_queue.cancel()
+            self._status_label.setText("Device changed or disconnected; cancelling transfer...")
+        self._download_btn.setEnabled(ready and not busy)
+        self._upload_btn.setEnabled(ready and not busy)
+        self._android_mkdir_btn.setEnabled(ready and not busy)
+        self._android_delete_btn.setEnabled(ready and not busy)
+        self._android_refresh_btn.setEnabled(ready and not busy)
+        self._cancel_btn.setEnabled(busy)
         if not ready:
             self._android_tree.clear_items()
             self._android_path_edit.setText("No device connected")
+        elif device.serial != old_serial and self.isVisible():
+            self._refresh_android()
 
     def _refresh_android(self) -> None:
         if self._device is None or self._device.adb_state != "device":
             return
         if not self._adb_status.found or not self._adb_status.path:
             return
+        if self._directory_worker is not None and self._directory_worker.isRunning():
+            self._pending_android_refresh = True
+            return
         self._android_tree.clear_items()
         path = self._current_android_path
         self._android_path_edit.setText(path)
-        items, err = list_android_directory(
+        self._status_label.setText("Loading Android files...")
+        self._status_label.setStyleSheet("")
+        worker = _AndroidDirectoryWorker(
             self._adb_status.path,
             self._device.serial,
             path,
+            parent=self,
         )
+        self._directory_worker = worker
+        worker.result_ready.connect(self._on_android_directory_ready)
+        worker.finished.connect(self._on_android_directory_worker_finished)
+        worker.start()
+
+    def refresh_android(self) -> None:
+        self._refresh_android()
+
+    def _on_android_directory_ready(
+        self,
+        serial: str,
+        path: str,
+        items: object,
+        err: object,
+    ) -> None:
+        if self._device is None or self._device.serial != serial or self._current_android_path != path:
+            return
         if err:
             self._status_label.setText(f"Error: {err}")
             self._status_label.setStyleSheet("color: #f27474;")
@@ -342,6 +391,15 @@ class FileTransferPage(QWidget):
             self._android_tree.addTopLevelItem(item)
         for it in items:
             self._android_tree.add_item(it.name, it.size, it.is_dir, it)
+
+    def _on_android_directory_worker_finished(self) -> None:
+        worker = self._directory_worker
+        self._directory_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self._pending_android_refresh:
+            self._pending_android_refresh = False
+            self._refresh_android()
 
     def _android_go_up(self) -> None:
         path = self._current_android_path.rstrip("/")
@@ -512,6 +570,7 @@ class FileTransferPage(QWidget):
         self._transfer_queue.progress.connect(self._on_transfer_progress)
         self._transfer_queue.file_finished.connect(self._on_transfer_file_finished)
         self._transfer_queue.all_finished.connect(self._on_transfer_all_finished)
+        self._transfer_queue.finished.connect(self._transfer_queue.deleteLater)
         self._cancel_btn.setEnabled(True)
         self._download_btn.setEnabled(False)
         self._upload_btn.setEnabled(False)
@@ -527,7 +586,10 @@ class FileTransferPage(QWidget):
 
     def _on_transfer_progress(self, p: TransferProgress) -> None:
         self._progress_bar.setValue(int(p.percentage))
-        self._status_label.setText(f"{p.filename}: {p.percentage:.0f}%")
+        self._status_label.setText(
+            f"{p.filename}: {p.percentage:.0f}% · {_format_size(int(p.bytes_per_second))}/s"
+        )
+        self.transfer_rate_changed.emit(p.bytes_per_second)
 
     def _on_transfer_file_finished(self, ok: bool, msg: str) -> None:
         if ok:
@@ -544,6 +606,13 @@ class FileTransferPage(QWidget):
         self._transfer_queue = None
         self._status_label.setText(msg)
         self._status_label.setStyleSheet("color: #4ad295;" if ok else "color: #f27474;")
+        self.transfer_rate_changed.emit(None)
         self._refresh_android()
         self._refresh_local()
-            self._status_label.setText(f"Android destination set: {self._android_dest}")
+
+    def wait_for_workers(self) -> None:
+        if self._transfer_queue is not None and self._transfer_queue.isRunning():
+            self._transfer_queue.cancel()
+            self._transfer_queue.wait()
+        if self._directory_worker is not None and self._directory_worker.isRunning():
+            self._directory_worker.wait()

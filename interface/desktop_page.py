@@ -1,4 +1,4 @@
-"""Desktop Mode page for configuring and running scrcpy over USB."""
+"""Desktop Mode page for configuring and running scrcpy over ADB."""
 
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ class DesktopPage(QWidget):
         # Header
         title = QLabel("Desktop")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Mirror your Android phone in its own scrcpy window over USB.")
+        subtitle = QLabel("Mirror and control your Android phone over the selected USB or Wi-Fi connection.")
         subtitle.setObjectName("pageSubtitle")
         layout.addWidget(title)
         layout.addWidget(subtitle)
@@ -826,7 +826,9 @@ class DesktopPage(QWidget):
             self._stop_btn.setEnabled(False)
         elif dev is None or dev.adb_state != "device":
             self._status_headline.setText("No authorized phone connected")
-            self._status_detail.setText("Connect your Android phone over USB and allow USB debugging.")
+            self._status_detail.setText(
+                "Connect over USB with debugging authorized, or pair the phone using Wi-Fi Wireless Debugging."
+            )
             self._start_btn.setEnabled(False)
             self._stop_btn.setEnabled(False)
         else:

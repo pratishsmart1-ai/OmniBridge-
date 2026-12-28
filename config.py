@@ -54,6 +54,9 @@ class AppConfig:
     log_level: str = "INFO"
     screenshot_dir: str | None = None
     device_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    connection_mode: str = "usb"
+    wifi_host: str | None = None
+    wifi_port: int = 0
 
     def get_device_settings(self, serial: str) -> Any:
         """Return StreamSettings for the given device serial (defaults if unseen)."""
@@ -104,6 +107,25 @@ class AppConfig:
             if isinstance(self.screenshot_dir, str) and self.screenshot_dir.strip()
             else None
         )
+        mode = self.connection_mode.strip().lower() if isinstance(self.connection_mode, str) else "usb"
+        if mode not in {"usb", "wifi"}:
+            mode = "usb"
+        wifi_host: str | None = None
+        if isinstance(self.wifi_host, str) and self.wifi_host.strip():
+            try:
+                from core.wifi_adb import validate_private_address
+
+                wifi_host = validate_private_address(self.wifi_host)
+            except ValueError:
+                logger.warning("Ignoring invalid Wi-Fi ADB address in settings.")
+        try:
+            if isinstance(self.wifi_port, bool):
+                raise ValueError
+            wifi_port = int(self.wifi_port)
+        except (TypeError, ValueError):
+            wifi_port = 0
+        if not 0 <= wifi_port <= 65535:
+            wifi_port = 0
 
         return AppConfig(
             adb_path=adb,
@@ -113,6 +135,9 @@ class AppConfig:
             log_level=level,
             screenshot_dir=screenshot_dir,
             device_profiles=clean_profiles,
+            connection_mode=mode,
+            wifi_host=wifi_host,
+            wifi_port=wifi_port,
         )
 
 
@@ -134,6 +159,9 @@ def load_config(path: Path | None = None) -> AppConfig:
             "log_level": raw.get("log_level", "INFO"),
             "screenshot_dir": raw.get("screenshot_dir"),
             "device_profiles": raw.get("device_profiles") if isinstance(raw.get("device_profiles"), dict) else {},
+            "connection_mode": raw.get("connection_mode", "usb"),
+            "wifi_host": raw.get("wifi_host"),
+            "wifi_port": raw.get("wifi_port", 5555),
         }
         return AppConfig(**allowed).normalized()
     except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:

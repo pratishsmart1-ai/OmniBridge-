@@ -29,8 +29,10 @@ def build_state_copy(
     selected: DeviceRecord | None,
     was_connected: bool,
     adb_error: str | None = None,
+    connection_mode: str = "usb",
 ) -> tuple[ConnectionState, str, str, str, str | None]:
     """Derive (state, headline, message, next_step, error_code) from current probe results."""
+    mode_label = "Wi-Fi" if connection_mode == "wifi" else "USB"
     if not adb_status.found:
         return (
             ConnectionState.ERROR,
@@ -45,7 +47,7 @@ def build_state_copy(
             ConnectionState.ERROR,
             "Could not query ADB",
             adb_error,
-            "Check your USB cable and verify ADB is working, then click Refresh.",
+            f"Check the {mode_label} connection and verify ADB is working, then click Refresh.",
             "adb_query_failed",
         )
 
@@ -54,15 +56,27 @@ def build_state_copy(
             return (
                 ConnectionState.DISCONNECTED,
                 "Phone disconnected",
-                "The USB connection to your phone was lost.",
-                "Reconnect your phone with a USB data cable. DroidDesk will detect it automatically.",
+                f"The {mode_label} connection to your phone was lost.",
+                (
+                    "Reconnect the phone to the same network, then use Reconnect."
+                    if connection_mode == "wifi"
+                    else "Reconnect your phone with a USB data cable. DroidDesk will detect it automatically."
+                ),
                 "disconnected",
             )
         return (
             ConnectionState.NO_DEVICE,
             "No phone detected",
-            "Connect your Android phone to this laptop with a USB cable that supports data transfer.",
-            "Enable Developer options and USB debugging on your phone, then plug it in.",
+            (
+                "No paired Android phone is connected through Wireless Debugging."
+                if connection_mode == "wifi"
+                else "Connect your Android phone to this laptop with a USB cable that supports data transfer."
+            ),
+            (
+                "Pair the phone in Developer options > Wireless debugging, or enter its private IP and ports."
+                if connection_mode == "wifi"
+                else "Enable Developer options and USB debugging on your phone, then plug it in."
+            ),
             "no_device",
         )
 
@@ -73,8 +87,12 @@ def build_state_copy(
         return (
             ConnectionState.AUTHORIZATION_REQUIRED,
             "Authorization required",
-            f"Your phone ({selected.display_name}) is detected, but USB debugging is not authorized yet.",
-            "Unlock your phone and tap Allow on the 'Allow USB debugging?' prompt (check 'Always allow from this computer').",
+            f"Your phone ({selected.display_name}) is detected, but ADB access is not authorized yet.",
+            (
+                "Complete the Wireless Debugging pairing prompt on Android."
+                if connection_mode == "wifi"
+                else "Unlock your phone and tap Allow on the 'Allow USB debugging?' prompt (check 'Always allow from this computer')."
+            ),
             "unauthorized",
         )
 
@@ -83,7 +101,11 @@ def build_state_copy(
             ConnectionState.ERROR,
             "Device is offline",
             f"ADB sees {selected.display_name}, but the connection is offline.",
-            "Unplug and reconnect the USB cable, try a different USB port, or toggle USB debugging off and back on.",
+            (
+                "Reconnect the phone to the same network, then use Reconnect."
+                if connection_mode == "wifi"
+                else "Unplug and reconnect the USB cable, try a different USB port, or toggle USB debugging off and back on."
+            ),
             "device_offline",
         )
 
@@ -100,7 +122,7 @@ def build_state_copy(
             ConnectionState.CONNECTED,
             f"Connected to {selected.display_name}",
             "Your phone is connected and ready.",
-            "Open the Desktop page to start mirroring your phone over USB.",
+            f"Open the Desktop page to start mirroring your phone over {mode_label}.",
             None,
         )
 

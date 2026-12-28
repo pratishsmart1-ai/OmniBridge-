@@ -110,3 +110,25 @@ def test_phone_selector_not_rebuilt_when_unchanged() -> None:
     page._update_device_selector([PHONE, other], other)
     assert not resets
     assert page._device_combo.currentData() == "B2"
+
+
+def test_monitor_filters_usb_and_wifi_devices_by_connection_mode(fake, monkeypatch) -> None:
+    monitor, data, _ = fake
+    wireless = DeviceRecord(serial="192.168.1.20:45678", adb_state="device")
+    data["devices"] = [PHONE, wireless]
+    snapshots = []
+    monitor.snapshot_updated.connect(snapshots.append)
+    monkeypatch.setattr(dm, "measure_adb_latency_ms", lambda *_args: 14.5)
+
+    monitor.update_config(None, None, 2000, connection_mode="wifi")
+    monitor._poll_once()
+
+    assert snapshots[-1].connection_mode == "wifi"
+    assert [device.serial for device in snapshots[-1].devices] == [wireless.serial]
+    assert snapshots[-1].latency_ms == 14.5
+
+    monitor.update_config(None, None, 2000, connection_mode="usb")
+    monitor._poll_once()
+    assert snapshots[-1].connection_mode == "usb"
+    assert [device.serial for device in snapshots[-1].devices] == [PHONE.serial]
+    assert snapshots[-1].latency_ms is None

@@ -143,3 +143,5 @@ class MonitorSnapshot:
     message: str = ""
     next_step: str = ""
     error_code: str | None = None
+    connection_mode: str = "usb"
+    latency_ms: float | None = None
