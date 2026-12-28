@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # DroidDesk
 
 > **Your Phone. Your Laptop. One Computer.**
@@ -54,3 +55,7 @@ python main.py
 ```powershell
 python -m pytest -v
 ```
+=======
+# OmniBridge-
+Connect your Android phone to Windows with USB and Wi-Fi. Features include screen mirroring, remote control, file transfer, and seamless device integration.
+>>>>>>> origin/main
